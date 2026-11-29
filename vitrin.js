@@ -27,6 +27,8 @@
   window.Date = VDate;
 
   var loggedOut = false, chats = [], messages = {}, seq = 0;
+  var saved = {};        // PUT ile "kaydedilen" ayarlar: yalnız bu sekmede, sayfa yenilenince kaybolur
+  var newInsights = {};  // bu sekmede üretilen AI İçgörü'ler (tesis başına)
   var nowIso = function () { return new VDate().toISOString(); };
 
   function sortedQuery(params) {
@@ -49,16 +51,69 @@
     return best ? JSON.parse(R[best].body) : undefined;
   }
 
+  // Sunucu filtreleri: kayıtta yalnız "hepsi" listesi var; filtre sunucudaki gibi burada uygulanır
+  // (server.py alarm_history, maintenance.list_tasks). Özet aynı kurallarla yeniden hesaplanır.
+  function alarmHistory(D, params) {
+    var base = lookup(D, "GET", "/alarms/history", new URLSearchParams({ days: "7", facility_id: params.get("facility_id") || "", include_demo: "true", status: "all" }));
+    if (!base) return undefined;
+    var since = new VDate().getTime() - Number(params.get("days") || 7) * 864e5;
+    var st = params.get("status") || "all", mid = params.get("machine_id"), met = params.get("metric"), kind = params.get("kind");
+    var items = base.items.filter(function (a) {
+      return RealDate.parse(a.started_at) >= since && (!mid || a.machine_id === mid) && (!met || a.metric === met) && (!kind || a.kind === kind) &&
+        (st !== "open" || !a.resolved_at) && (st !== "resolved" || a.resolved_at) && (params.get("include_demo") !== "false" || a.demo !== true);
+    });
+    var by = {}, order = [];
+    items.forEach(function (a) {
+      if (!by[a.machine_id]) { by[a.machine_id] = { machine_id: a.machine_id, machine_name: a.machine_name, count: 0, duration_min: 0 }; order.push(a.machine_id); }
+      by[a.machine_id].count += 1; by[a.machine_id].duration_min = Math.round((by[a.machine_id].duration_min + a.duration_min) * 10) / 10;
+    });
+    return { items: items, summary: {
+      total: items.length, open: items.filter(function (a) { return !a.resolved_at; }).length,
+      unacknowledged: items.filter(function (a) { return !a.acknowledged_by; }).length,
+      total_duration_min: Math.round(items.reduce(function (t, a) { return t + a.duration_min; }, 0) * 10) / 10,
+      by_machine: order.map(function (k) { return by[k]; }).sort(function (x, y) { return y.count - x.count; }),
+    } };
+  }
+  function maintenanceList(D, params) {
+    var base = lookup(D, "GET", "/maintenance", new URLSearchParams({ facility_id: params.get("facility_id") || "", status: "active" }));
+    if (!base) return undefined;
+    if (params.get("status") !== "done") return base;  // kayıtta tamamlanmış görev yok: "Tümü" = "Aktif"
+    return { items: [], summary: { open: 0, overdue: 0, loss_tl_day: 0, loss_kwh_day: 0, loss_tl_total: 0, loss_tl_total_basis: null } };
+  }
+
+  // Vitrinde yapılmayan işlemler: başarı gibi görünmesin, açık mesaj versin
+  var NOT_IN_VITRIN = [
+    ["POST", /^\/(settings\/whatsapp\/test)$/, "Vitrin sürümünde WhatsApp mesajı gönderilmez"],
+    ["POST", /^\/(notifications\/alarm\/test|notifications\/report\/send-now|solar\/alert\/test)$/, "Vitrin sürümünde e-posta gönderilmez"],
+    ["POST", /^\/setup\/test\//, "Vitrin sürümünde bağlantı denenmez"],
+    ["POST", /^\/gateways$/, "Vitrin sürümünde gateway anahtarı üretilmez"],
+    ["POST", /^\/platform\/tenants$/, "Vitrin sürümünde firma açılmaz"],
+    ["POST", /^\/platform\/tenants\/[^/]+\/admin$/, "Vitrin sürümünde kullanıcı açılmaz"],
+    ["DELETE", /^\/demo\/data$/, "Vitrin sürümünde veri silinmez"],
+  ];
+
   function parseBody(b) { try { return typeof b === "string" ? JSON.parse(b) : (b || {}); } catch (e) { return {}; } }
 
   function handle(D, method, path, params, body) {
     if (path === "/auth/me") return loggedOut ? { status: 401, data: { detail: "Oturum yok" } } : { data: lookup(D, "GET", path, params) || D.login };
     if (path === "/auth/login") { loggedOut = false; return { data: D.login }; }
     if (path === "/auth/logout") { loggedOut = true; return { data: { ok: true } }; }
+    for (var i = 0; i < NOT_IN_VITRIN.length; i++) {
+      if (NOT_IN_VITRIN[i][0] === method && NOT_IN_VITRIN[i][1].test(path)) return { status: 400, data: { detail: NOT_IN_VITRIN[i][2] } };
+    }
+    if (method === "GET" && path === "/alarms/history") return wrap(alarmHistory(D, params), path, params);
+    if (method === "GET" && path === "/maintenance") return wrap(maintenanceList(D, params), path, params);
+    if (method === "GET" && path === "/ai/insights") {
+      var rec = lookup(D, "GET", path, params) || [];
+      return { data: (newInsights[params.get("facility_id")] || []).concat(rec) };
+    }
     if (method === "POST" && path === "/ai/insights") {
       var b = parseBody(body), eng = b.engine === "rules" ? "rules" : "claude";
       var it = D.insights[b.facility_id + "|" + eng] || D.insights[b.facility_id + "|rules"];
-      return it ? { data: Object.assign({}, it, { id: "vitrin-" + (++seq), created_at: nowIso() }) } : { status: 404, data: { detail: "Vitrinde bu tesis için analiz yok" } };
+      if (!it) return { status: 404, data: { detail: "Vitrinde bu tesis için analiz yok" } };
+      var made = Object.assign({}, it, { id: "vitrin-" + (++seq), created_at: nowIso() });
+      (newInsights[b.facility_id] = newInsights[b.facility_id] || []).unshift(made);
+      return { data: made };
     }
     if (method === "POST" && path === "/ai/chats") {
       var c = { id: "vitrin-chat-" + (++seq), facility_id: parseBody(body).facility_id, user_id: "vitrin", title: "Yeni sohbet", created_at: nowIso(), updated_at: nowIso() };
@@ -71,12 +126,28 @@
     if (method === "DELETE" && path.indexOf("/ai/chats/") === 0) {
       var id = path.split("/")[3]; chats = chats.filter(function (c) { return c.id !== id; }); return { data: { ok: true } };
     }
+    var key = path + (params.toString() ? "?" + sortedQuery(params) : "");
+    if (method === "PUT") {
+      // Sunucu kaydedilen nesnenin tamamını döner; ön yüz onu ekrana koyar. Kayıtlı GET cevabıyla birleştir
+      // (yoksa eksik alanlar yüzünden ekran çöküyordu). Bu sekmede tekrar açılınca da aynı değer görünür.
+      var prev = saved[key] || lookup(D, "GET", path, params);
+      if (prev && typeof prev === "object" && !Array.isArray(prev)) {
+        saved[key] = Object.assign({}, prev, parseBody(body));
+        return { data: saved[key] };
+      }
+    }
+    if (method === "GET" && saved[key]) return { data: saved[key] };
     if (method === "GET") {
       var r = lookup(D, "GET", path, params);
       if (r === undefined) console.warn("vitrin-eksik", path, sortedQuery(params));
       return r === undefined ? { status: 404, data: { detail: "Bu bilgi vitrin sürümünde yok" } } : { data: r };
     }
     return { data: Object.assign({ ok: true }, parseBody(body)) };  // kaydet / sil / güncelle: kalıcı olmaz
+  }
+
+  function wrap(r, path, params) {
+    if (r === undefined) console.warn("vitrin-eksik", path, sortedQuery(params));
+    return r === undefined ? { status: 404, data: { detail: "Bu bilgi vitrin sürümünde yok" } } : { data: r };
   }
 
   async function adapter(config) {
@@ -185,15 +256,15 @@
 
   window.__VITRIN__ = { adapter: adapter };
 
-  // Köşe etiketi
+  // Üst şerit: sayfanın akışında durur, hiçbir düğmenin üstüne binmez (eski sabit köşe kutusu menüyü örtüyordu)
   function badge() {
     var d = document.createElement("div");
     d.setAttribute("role", "note");
-    d.style.cssText = "position:fixed;left:calc(12px + env(safe-area-inset-left,0px));bottom:calc(150px + env(safe-area-inset-bottom,0px));z-index:2147483647;width:216px;" +
-      "background:rgba(15,23,42,.92);color:#fdba74;border:1px solid rgba(251,146,60,.5);border-radius:8px;padding:6px 10px;" +
-      "font:12px/1.35 'IBM Plex Sans',system-ui,sans-serif;pointer-events:none";
-    d.innerHTML = "<b>Vitrin sürümü</b><br><span style='color:#cbd5e1'>Örnek veri, kayıt anındaki hâli. Değişiklikler kaydedilmez; asistan konuya göre kayıtlı örnek cevap gösterir.</span>";
-    document.body.appendChild(d);
+    d.setAttribute("data-testid", "vitrin-badge");
+    d.style.cssText = "background:#0f172a;color:#cbd5e1;border-bottom:1px solid rgba(251,146,60,.45);padding:4px 16px;" +
+      "font:12px/1.4 'IBM Plex Sans',system-ui,sans-serif;text-align:center";
+    d.innerHTML = "<b style='color:#fdba74'>Vitrin sürümü</b> · Örnek veri, kayıt anındaki hâli. Değişiklikler kaydedilmez; asistan konuya göre kayıtlı örnek cevap gösterir.";
+    document.body.insertBefore(d, document.body.firstChild);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", badge); else badge();
 })();
